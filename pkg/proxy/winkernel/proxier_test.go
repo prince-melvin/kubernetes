@@ -1211,6 +1211,197 @@ func TestUpdateLoadBalancerWhenSupported(t *testing.T) {
 
 }
 
+func TestLoadBalancerUpdateRetryEndpointReferences(t *testing.T) {
+	for _, networkType := range []string{NETWORK_TYPE_L2BRIDGE, NETWORK_TYPE_OVERLAY} {
+		for _, failedPolicy := range []struct {
+			name string
+			port uint16
+		}{
+			{name: "ClusterIP", port: 80},
+			{name: "NodePort", port: 3001},
+		} {
+			for _, recreateEndpoint := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/recreate=%t", networkType, failedPolicy.name, recreateEndpoint), func(t *testing.T) {
+					proxier := NewFakeProxier(t, testNodeName, netutils.ParseIPSloppy("10.0.0.1"), networkType, true)
+					proxier.supportedFeatures.ModifyLoadbalancer = true
+					hcnMock := proxier.hcn.(*fakehcn.HcnMock)
+					svcNames := []proxy.ServicePortName{
+						{NamespacedName: makeNSN("ns1", "svc1"), Port: "p80", Protocol: v1.ProtocolTCP},
+						{NamespacedName: makeNSN("ns1", "svc2"), Port: "p80", Protocol: v1.ProtocolTCP},
+					}
+					var services []*v1.Service
+					for i, name := range svcNames {
+						services = append(services, makeTestService(name.Namespace, name.Name, func(svc *v1.Service) {
+							svc.Spec.Type = v1.ServiceTypeNodePort
+							svc.Spec.ClusterIP = fmt.Sprintf("10.20.30.%d", 41+i)
+							svc.Spec.Ports = []v1.ServicePort{{Name: name.Port, Port: 80, Protocol: v1.ProtocolTCP, NodePort: int32(3001 + i)}}
+						}))
+					}
+					makeSlice := func(name proxy.ServicePortName, addresses ...string) *discovery.EndpointSlice {
+						return makeTestEndpointSlice(name.Namespace, name.Name, 1, func(slice *discovery.EndpointSlice) {
+							slice.AddressType = discovery.AddressTypeIPv4
+							slice.Ports = []discovery.EndpointPort{{Name: ptr.To(name.Port), Port: ptr.To[int32](80), Protocol: ptr.To(v1.ProtocolTCP)}}
+							for _, address := range addresses {
+								slice.Endpoints = append(slice.Endpoints, discovery.Endpoint{Addresses: []string{address}})
+							}
+						})
+					}
+					findEndpoint := func(name proxy.ServicePortName, ip string) *endpointInfo {
+						t.Helper()
+						for _, endpoint := range proxier.endpointsMap[name] {
+							if endpoint.IP() == ip {
+								return endpoint.(*endpointInfo)
+							}
+						}
+						t.Fatalf("Endpoint %s missing from service %s", ip, name)
+						return nil
+					}
+					syncRules := func() {
+						proxier.setInitialized(true)
+						proxier.syncProxyRules()
+					}
+
+					oldSlice := makeSlice(svcNames[0], epIpAddressRemote)
+					otherSlice := makeSlice(svcNames[1], epIpAddressRemote)
+					makeServiceMap(proxier, services...)
+					populateEndpointSlices(proxier, oldSlice, otherSlice)
+					syncRules()
+					firstEndpoint := findEndpoint(svcNames[0], epIpAddressRemote)
+					otherEndpoint := findEndpoint(svcNames[1], epIpAddressRemote)
+					if firstEndpoint == otherEndpoint {
+						t.Fatal("Service ports must have separate endpoint objects")
+					}
+					sharedID := firstEndpoint.hnsID
+					assert.NotEmpty(t, sharedID)
+					assert.Equal(t, sharedID, otherEndpoint.hnsID)
+					assert.Equal(t, uint16(2), *proxier.endPointsRefCount[sharedID])
+					firstService := proxier.svcPortMap[svcNames[0]].(*serviceInfo)
+					otherService := proxier.svcPortMap[svcNames[1]].(*serviceInfo)
+					assert.True(t, firstService.policyApplied)
+					assert.True(t, otherService.policyApplied)
+
+					const addedIP = "192.168.2.4"
+					newSlice := makeSlice(svcNames[0], epIpAddressRemote, addedIP)
+					proxier.setInitialized(false)
+					proxier.OnEndpointSliceUpdate(oldSlice, newSlice)
+					hcnMock.UpdateLoadBalancerError = errors.New("injected load balancer update failure")
+					hcnMock.UpdateLoadBalancerErrorPort = failedPolicy.port
+					for attempt := 0; attempt < 3; attempt++ {
+						syncRules()
+						assert.False(t, firstService.policyApplied, "failed update must remain retryable")
+						assert.True(t, otherService.policyApplied)
+						assert.Equal(t, uint16(2), *proxier.endPointsRefCount[sharedID], "attempt %d", attempt)
+						added := findEndpoint(svcNames[0], addedIP)
+						assert.Equal(t, uint16(1), *proxier.endPointsRefCount[added.hnsID], "attempt %d", attempt)
+						if networkType == NETWORK_TYPE_OVERLAY {
+							assert.Equal(t, uint16(1), *firstService.remoteEndpoint.refCount)
+							assert.Equal(t, uint16(1), *otherService.remoteEndpoint.refCount)
+						}
+						if failedPolicy.name == "NodePort" {
+							lb, err := hcnMock.GetLoadBalancerByID(firstService.hnsID)
+							if assert.NoError(t, err) {
+								assert.Len(t, lb.HostComputeEndpoints, 2, "ClusterIP update must succeed before the NodePort failure")
+							}
+						}
+					}
+
+					oldID := sharedID
+					if recreateEndpoint {
+						endpoint, err := hcnMock.GetEndpointByID(sharedID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						assert.NoError(t, hcnMock.DeleteEndpoint(endpoint))
+						otherService.policyApplied = false
+					}
+					hcnMock.UpdateLoadBalancerError = nil
+					syncRules()
+					assert.True(t, firstService.policyApplied)
+					assert.True(t, otherService.policyApplied)
+					sharedID = findEndpoint(svcNames[0], epIpAddressRemote).hnsID
+					assert.Equal(t, sharedID, findEndpoint(svcNames[1], epIpAddressRemote).hnsID)
+					assert.Equal(t, uint16(2), *proxier.endPointsRefCount[sharedID])
+					if recreateEndpoint {
+						assert.NotEqual(t, oldID, sharedID)
+						assert.Zero(t, *proxier.endPointsRefCount[oldID])
+					}
+					addedID := findEndpoint(svcNames[0], addedIP).hnsID
+
+					proxier.setInitialized(false)
+					proxier.OnEndpointSliceDelete(newSlice)
+					syncRules()
+					assert.Equal(t, uint16(1), *proxier.endPointsRefCount[sharedID])
+					assert.Zero(t, *proxier.endPointsRefCount[addedID])
+					_, err := hcnMock.GetEndpointByID(sharedID)
+					assert.NoError(t, err, "the other service still owns the shared endpoint")
+					_, err = hcnMock.GetEndpointByID(addedID)
+					assert.Error(t, err, "the removed endpoint must not leak after retries")
+
+					proxier.setInitialized(false)
+					proxier.OnEndpointSliceDelete(otherSlice)
+					syncRules()
+					assert.Zero(t, *proxier.endPointsRefCount[sharedID])
+					_, err = hcnMock.GetEndpointByID(sharedID)
+					assert.Error(t, err, "the last service released the shared endpoint")
+					var vipReferences []*uint16
+					if networkType == NETWORK_TYPE_OVERLAY {
+						vipReferences = []*uint16{firstService.remoteEndpoint.refCount, otherService.remoteEndpoint.refCount}
+					}
+					proxier.setInitialized(false)
+					deleteServices(proxier, services...)
+					syncRules()
+					for _, refCount := range vipReferences {
+						assert.Zero(t, *refCount)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestEndpointReferenceRelease(t *testing.T) {
+	proxier := NewFakeProxier(t, testNodeName, netutils.ParseIPSloppy("10.0.0.1"), NETWORK_TYPE_L2BRIDGE, false)
+	endpoint, err := proxier.hns.createEndpoint(&endpointInfo{ip: epIpAddressRemote, macAddress: macAddress}, testNetwork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCount := proxier.endPointsRefCount.getRefCount(endpoint.hnsID)
+	*refCount = 2
+	first := &endpointInfo{hnsID: endpoint.hnsID, refCount: refCount, refCountHeld: true, hns: proxier.hns}
+	second := &endpointInfo{hnsID: endpoint.hnsID, refCount: refCount, refCountHeld: true, hns: proxier.hns}
+
+	first.DecrementRefCount()
+	first.DecrementRefCount()
+	first.Cleanup()
+	assert.Equal(t, uint16(1), *refCount, "repeated release must not consume the other owner's reference")
+	_, err = proxier.hcn.GetEndpointByID(endpoint.hnsID)
+	assert.NoError(t, err)
+
+	second.Cleanup()
+	second.Cleanup()
+	assert.Zero(t, *refCount)
+	_, err = proxier.hcn.GetEndpointByID(endpoint.hnsID)
+	assert.Error(t, err, "the final owner's cleanup must delete the remote endpoint")
+}
+
+func TestCleanupWithoutEndpointReference(t *testing.T) {
+	for _, isLocal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%t", isLocal), func(t *testing.T) {
+			proxier := NewFakeProxier(t, testNodeName, netutils.ParseIPSloppy("10.0.0.1"), NETWORK_TYPE_L2BRIDGE, false)
+			hcnMock := proxier.hcn.(*fakehcn.HcnMock)
+			hcnMock.PopulateQueriedEndpoints(endpointLocal1, networkId, epIpAddressLocal1, macAddressLocal1, prefixLen)
+			refCount := new(uint16)
+			endpoint := &endpointInfo{hnsID: endpointLocal1, isLocal: isLocal, refCount: refCount, hns: proxier.hns}
+			endpoint.DecrementRefCount()
+			endpoint.Cleanup()
+			endpoint.Cleanup()
+			assert.Zero(t, *refCount, "cleanup without acquisition must not underflow")
+			_, err := hcnMock.GetEndpointByID(endpointLocal1)
+			assert.NoError(t, err, "an unowned endpoint must not be deleted")
+		})
+	}
+}
+
 func TestUpdateLoadBalancerWhenUnsupported(t *testing.T) {
 	proxier := NewFakeProxier(t, testNodeName, netutils.ParseIPSloppy("10.0.0.1"), NETWORK_TYPE_OVERLAY, true)
 	if proxier == nil {

@@ -291,6 +291,7 @@ type endpointInfo struct {
 	macAddress      string
 	hnsID           string
 	refCount        *uint16
+	refCountHeld    bool
 	providerAddress string
 	hns             HostNetworkService
 
@@ -504,8 +505,11 @@ func newSourceVIP(hns HostNetworkService, network string, ip string, mac string,
 
 func (ep *endpointInfo) DecrementRefCount() {
 	klog.V(3).InfoS("Decrementing Endpoint RefCount", "endpointInfo", ep)
-	if !ep.IsLocal() && ep.refCount != nil && *ep.refCount > 0 {
-		*ep.refCount--
+	if !ep.IsLocal() && ep.refCountHeld && ep.refCount != nil {
+		if *ep.refCount > 0 {
+			*ep.refCount--
+		}
+		ep.refCountHeld = false
 	}
 	refCount := 0
 	if ep.refCount != nil {
@@ -516,13 +520,13 @@ func (ep *endpointInfo) DecrementRefCount() {
 
 func (ep *endpointInfo) Cleanup() {
 	klog.V(3).InfoS("Endpoint cleanup", "endpointInfo", ep)
-	if !ep.IsLocal() && ep.refCount != nil {
-		*ep.refCount--
+	if !ep.IsLocal() && ep.refCountHeld && ep.refCount != nil {
+		ep.DecrementRefCount()
 
 		// Remove the remote hns endpoint, if no service is referring it
 		// Never delete a Local Endpoint. Local Endpoints are already created by other entities.
 		// Remove only remote endpoints created by this service
-		if *ep.refCount <= 0 && !ep.IsLocal() {
+		if *ep.refCount == 0 {
 			klog.V(4).InfoS("Removing endpoints, since no one is referencing it", "endpoint", ep)
 			err := ep.hns.deleteEndpoint(ep.hnsID)
 			if err == nil {
@@ -1293,6 +1297,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 				newHnsEndpoint.refCount = proxier.endPointsRefCount.getRefCount(newHnsEndpoint.hnsID)
 				*newHnsEndpoint.refCount++
+				newHnsEndpoint.refCountHeld = true
 				svcInfo.remoteEndpoint = newHnsEndpoint
 				updateQueriedEndpoints(newHnsEndpoint, queriedEndpoints)
 			}
@@ -1446,12 +1451,16 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			klog.V(1).InfoS("Hns endpoint resource", "endpointInfo", newHnsEndpoint)
 
 			hnsEndpoints = append(hnsEndpoints, *newHnsEndpoint)
+			if ep.hnsID != newHnsEndpoint.hnsID {
+				ep.DecrementRefCount()
+			}
 			if newHnsEndpoint.IsLocal() {
 				hnsLocalEndpoints = append(hnsLocalEndpoints, *newHnsEndpoint)
-			} else {
+			} else if !ep.refCountHeld {
 				// We only share the refCounts for remote endpoints
 				ep.refCount = proxier.endPointsRefCount.getRefCount(newHnsEndpoint.hnsID)
 				*ep.refCount++
+				ep.refCountHeld = true
 			}
 
 			ep.hnsID = newHnsEndpoint.hnsID

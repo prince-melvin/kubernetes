@@ -38,6 +38,8 @@ type HcnMock struct {
 	ShouldFailDeleteLoadBalancer bool
 	ShouldReturnHnsNotRunning    bool
 	CreateLoadBalancerError      error
+	UpdateLoadBalancerError      error
+	UpdateLoadBalancerErrorPort  uint16
 }
 
 func (hcnObj HcnMock) generateEndpointGuid() (endpointId string, endpointName string) {
@@ -247,6 +249,9 @@ func (hcnObj HcnMock) CreateLoadBalancer(loadBalancer *hcn.HostComputeLoadBalanc
 }
 
 func (hcnObj HcnMock) UpdateLoadBalancer(loadBalancer *hcn.HostComputeLoadBalancer, hnsLbID string) (*hcn.HostComputeLoadBalancer, error) {
+	if hcnObj.UpdateLoadBalancerError != nil && (hcnObj.UpdateLoadBalancerErrorPort == 0 || loadBalancer.PortMappings[0].ExternalPort == hcnObj.UpdateLoadBalancerErrorPort) {
+		return nil, hcnObj.UpdateLoadBalancerError
+	}
 	if _, ok := loadbalancerMap[hnsLbID]; !ok {
 		return nil, fmt.Errorf("LoadBalancer id %s Not Present", loadBalancer.Id)
 	}
